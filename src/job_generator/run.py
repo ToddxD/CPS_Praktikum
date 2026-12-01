@@ -27,7 +27,7 @@ def generate_job(timestamp):
         "job_id": unique_job_id,
         "job_type": random.choice(job_types),
         "release_time": timestamp,
-        "deadline": (release_time + datetime.timedelta(hours=2)).isoformat(),
+        "deadline": (release_time + datetime.timedelta(minutes=random.randint(60, 240))).isoformat(),
     }
 
 
@@ -54,15 +54,15 @@ def on_message_tick(client, userdata, msg):
 
     match state:
         case "normal":
-            if (tick_counter % 15) == 0:
+            if (tick_counter % (15 + job_randomness)) == 0:
                 job_randomness = random.randint(-3, 3)
                 publish_jobs(random.randint(0, 1), timestamp, client)
         case "burst":
-            if (tick_counter % 3) == 0:
+            if (tick_counter % (3 + job_randomness)) == 0:
                 job_randomness = random.randint(-2, 2)
                 publish_jobs(random.randint(1, 3), timestamp, client)
         case "max":
-            if (tick_counter % 2) == 0:
+            if (tick_counter % (2 + job_randomness)) == 0:
                 job_randomness = random.randint(-1, 1)
                 publish_jobs(random.randint(2, 4), timestamp, client)
 
