@@ -1,5 +1,6 @@
 import asyncio
 import collections
+import json
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -20,6 +21,7 @@ POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "0.05"))
 MQTT_HOST = os.getenv("MQTT_HOST", "mqttbroker")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
 TICK_TOPIC = "tickgen/tick"
+CMD_TOPIC = os.getenv("CMD_TOPIC", "/fdm/command")
 # Fenster fuer die gleitende Auslastung: 120 Ticks a 30 s Simulationszeit = 60 min
 UTILIZATION_WINDOW_TICKS = int(os.getenv("UTILIZATION_WINDOW_TICKS", "120"))
 
@@ -53,6 +55,10 @@ PROFILES: dict[int, dict[int, list[tuple[float, float]]]] = {
 }
 
 
+class _MachineFaultRequested(Exception):
+    """Wird ausgeloest, wenn per MQTT ein Fehler fuer diese Maschine angefordert wurde."""
+
+
 def _parse_sim_time(text: str) -> datetime:
     value = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
     return _as_utc(value)
@@ -70,12 +76,14 @@ class FdmWorker:
         machine_id: str,
         machine_type: int,
         poll_interval: float = 0.1,
+        loop: asyncio.AbstractEventLoop | None = None,
     ):
         self.endpoint = endpoint
         self.ns_uri = ns_uri
         self.machine_id = machine_id
         self.machine_type = machine_type if machine_type in PROFILES else 1
         self.poll_interval = poll_interval
+        self.loop = loop
         self.client = Client(self.endpoint)
         self.ns: int | None = None
 
@@ -83,6 +91,7 @@ class FdmWorker:
         self.sim_now: datetime | None = None
         self.tick_count = 0
         self.state = IDLE
+        self.fault_requested = False
 
         # Kennzahlen
         self.completed = 0
@@ -98,17 +107,56 @@ class FdmWorker:
         self.nodes: dict[str, object] = {}
         self._start_mqtt()
 
-    # ---- Simulationszeit ----------------------------------------------------
+    def _set_fault_flag(self, requested: bool):
+        self.fault_requested = requested
+        status = "AKTIV (FAILED)" if requested else "AUFGEHOBEN (CLEAR)"
+        print(f"[{self.machine_id}] MQTT-Fehlersteuerung: {status}")
+
+    def _apply_command_payload(self, raw_payload: str):
+        data = json.loads(raw_payload)
+        if not isinstance(data, dict):
+            raise ValueError("JSON-Payload muss ein Objekt sein")
+
+        target_id = data.get("machine_id")
+        raw_action = str(data.get("action", "")).strip().lower()
+
+        if target_id not in (self.machine_id, "ALL"):
+            return
+
+        if raw_action == "fault":
+            requested = True
+        elif raw_action == "clear":
+            requested = False
+        else:
+            raise ValueError(f"Unbekannte action '{raw_action}' (erwartet 'fault' oder 'clear')")
+
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(self._set_fault_flag, requested)
+        else:
+            self._set_fault_flag(requested)
+
+    # ---- Simulationszeit & Befehle via MQTT -------------------------------
     def _start_mqtt(self):
         def on_message(_client, _userdata, msg):
-            try:
-                self.sim_now = _parse_sim_time(msg.payload.decode("utf-8"))
-                self.tick_count += 1
-            except ValueError as exc:
-                print(f"[{self.machine_id}] Ungueltiger Tick: {exc}")
+            payload_text = msg.payload.decode("utf-8", errors="replace")
+            if msg.topic == TICK_TOPIC:
+                try:
+                    self.sim_now = _parse_sim_time(payload_text)
+                    self.tick_count += 1
+                except ValueError as exc:
+                    print(f"[{self.machine_id}] Ungueltiger Tick: {exc}")
+                return
+
+            if msg.topic == CMD_TOPIC:
+                try:
+                    self._apply_command_payload(payload_text)
+                except Exception as exc:
+                    print(f"[{self.machine_id}] Ungueltiger Befehl auf '{CMD_TOPIC}': {exc}")
 
         def on_connect(client, _userdata, _flags, _rc, _props=None):
             client.subscribe(TICK_TOPIC)
+            client.subscribe(CMD_TOPIC)
 
         self.mqtt = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2, f"{self.machine_id}_worker"
@@ -118,12 +166,18 @@ class FdmWorker:
         self.mqtt.connect_async(MQTT_HOST, MQTT_PORT, 60)
         self.mqtt.loop_start()
 
+    def _check_fault(self):
+        if self.fault_requested:
+            raise _MachineFaultRequested()
+
     async def _wait_sim_until(self, target: datetime):
         while self.sim_now is None or self.sim_now < target:
+            self._check_fault()
             await asyncio.sleep(0.05)
 
     async def _wait_first_tick(self):
         while self.sim_now is None:
+            self._check_fault()
             await asyncio.sleep(0.1)
 
     # ---- OPC UA Helfer ------------------------------------------------------
@@ -163,9 +217,11 @@ class FdmWorker:
 
         Der Worker setzt nur LeistungAngefordert. Aktuelle Power wird ausschliesslich vom
         Server erhoeht, und nur wenn die Summe aller Maschinen das Limit einhaelt."""
+        self._check_fault()
         await self._write("LeistungAngefordert", power_w, ua.VariantType.Double)
         waiting = False
         while float(await self.nodes["Power"].read_value()) != power_w:
+            self._check_fault()
             if not waiting:
                 waiting = True
                 await self._set_state(WAITING_POWER)
@@ -176,6 +232,12 @@ class FdmWorker:
         # Server dazwischen "Anfrage offen, Power 0" und erteilt die Leistung ein zweites Mal.
         await self._write("LeistungAngefordert", 0.0, ua.VariantType.Double)
         await self._write("Power", 0.0, ua.VariantType.Double)
+
+    async def _enter_fault_state(self, reason: str | None = None):
+        if reason:
+            print(f"[{self.machine_id}] Fehler ({reason}) -> Zustand FAILED (4)")
+        await self._release_power()
+        await self._set_state(FAILED)
 
     # ---- Job ----------------------------------------------------------------
     async def _execute_job(self, job_id: str, job_type: int, release, deadline):
@@ -189,6 +251,7 @@ class FdmWorker:
         print(f"[{self.machine_id}] Starte '{job_id}' (Typ {job_type}) bei {start:%H:%M}")
 
         for art_idx, (power_w, minutes) in enumerate(profile):
+            self._check_fault()
             await self._write("Art", art_idx, ua.VariantType.Int32)
             await self._write("Duration", float(minutes), ua.VariantType.Double)
             await self._acquire_power(power_w)
@@ -257,11 +320,24 @@ class FdmWorker:
                     await self._release_power()
                     await self._write("Duration", 0.0, ua.VariantType.Double)
                     await self._write("Art", 0, ua.VariantType.Int32)
-                    await self._set_state(IDLE)
+                    if self.fault_requested:
+                        await self._set_state(FAILED)
+                    else:
+                        await self._set_state(IDLE)
                     await self._write_metrics()
                     util_task = asyncio.create_task(self._utilization_loop())
 
                     while True:
+                        if self.fault_requested:
+                            if self.state != FAILED:
+                                await self._enter_fault_state("MQTT-Befehl")
+                            await asyncio.sleep(self.poll_interval)
+                            continue
+
+                        if self.state == FAILED:
+                            # Fehler wurde per MQTT zurueckgesetzt
+                            await self._set_state(IDLE)
+
                         zustand = int(await self.nodes["Zustand"].read_value())
                         if zustand == ASSIGNED:
                             job_id = str(await self.nodes["jobId"].read_value())
@@ -272,6 +348,8 @@ class FdmWorker:
                                     _as_utc(await self.nodes["releaseTime"].read_value()),
                                     _as_utc(await self.nodes["deadline"].read_value()),
                                 )
+                            except _MachineFaultRequested:
+                                await self._enter_fault_state("MQTT-Befehl waehrend Job")
                             except (ConnectionError, asyncio.CancelledError):
                                 raise
                             except Exception as exc:
@@ -279,7 +357,8 @@ class FdmWorker:
                                 await self._release_power()
                                 await self._set_state(FAILED)
                                 await asyncio.sleep(2)
-                                await self._set_state(IDLE)
+                                if not self.fault_requested:
+                                    await self._set_state(IDLE)
                         await asyncio.sleep(self.poll_interval)
 
             except asyncio.CancelledError:
@@ -296,6 +375,7 @@ class FdmWorker:
 
 
 async def main():
+    loop = asyncio.get_running_loop()
     await asyncio.gather(
         *(
             FdmWorker(
@@ -304,6 +384,7 @@ async def main():
                 machine_id=machine_id,
                 machine_type=MACHINE_TYPE,
                 poll_interval=POLL_INTERVAL,
+                loop=loop,
             ).run()
             for machine_id in MACHINE_IDS
         )
