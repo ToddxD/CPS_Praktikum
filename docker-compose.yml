@@ -14,6 +14,7 @@ services:
     environment:
       <<: *opcua-env
       POWER_LIMIT_W: "2000"   # feste Anschlussleistung des Produktionssystems (W)
+      ZUWEISUNG: "zufall"     # Startmodus: zufall (Aufgabe 2) | zentral (Aufgabe 3), in FUXA umschaltbar
     healthcheck:
       test: ["CMD-SHELL", "python -c 'import socket; s=socket.socket(); s.settimeout(1); s.connect((\"localhost\", 4840)); s.close()' || exit 1"]
       interval: 5s

@@ -1,6 +1,8 @@
 import asyncio
 import collections
 import datetime as dt
+import heapq
+import itertools
 import json
 import os
 import random
@@ -17,6 +19,34 @@ DEFAULT_MQTT_TOPIC = "generator/jobs"
 DEFAULT_POWER_LIMIT_W = 2000.0  # feste Anschlussleistung des Produktionssystems
 # Instanzname:Maschinentyp -- je Typ 3 Instanzen (Name: FDM_<Typ>_<Nr>)
 DEFAULT_MACHINES = ",".join(f"FDM_{t}_{i}:{t}" for t in (1, 2, 3) for i in (1, 2, 3))
+TICK_TOPIC = "tickgen/tick"
+# Zuweisungsmodus, umschaltbar per MQTT (FUXA): "zufall" = Aufgabe 2 (keine Koordination),
+# "zentral" = Aufgabe 3 (zentrale Queue, Auswahl nach zuweisung_ablauf.drawio)
+MODE_TOPIC = "fuxa/zuweisung/modus"
+MODES = ("zufall", "zentral")
+
+# Stufenprofile [(Power W, Dauer min), ...] je Maschinentyp und Jobtyp (Aufgabenblatt 2.1.2).
+# Kopie der Tabelle aus src/fdm/run.py -- bei Aenderungen beide Stellen anpassen.
+PROFILES: dict[int, dict[int, list[tuple[float, float]]]] = {
+    1: {
+        1: [(364, 2), (196, 50), (42, 6)],
+        2: [(357, 2), (203, 62), (43, 6)],
+        3: [(370, 6), (242, 50), (42, 10)],
+        4: [(354, 2), (201, 28), (48, 6)],
+    },
+    2: {
+        1: [(352, 12), (300, 24), (43, 12)],
+        2: [(373, 10), (320, 26), (48, 14)],
+        3: [(371, 14), (338, 22), (43, 14)],
+        4: [(371, 10), (334, 12), (45, 12)],
+    },
+    3: {
+        1: [(371, 8), (302, 34), (43, 12)],
+        2: [(372, 8), (379, 38), (44, 12)],
+        3: [(372, 8), (290, 32), (43, 12)],
+        4: [(372, 8), (303, 30), (46, 12)],
+    },
+}
 
 
 def _parse_dt(value) -> datetime:
@@ -48,6 +78,13 @@ class OpcUaServer:
         self.power_limit = float(os.getenv("POWER_LIMIT_W", str(DEFAULT_POWER_LIMIT_W)))
         self.mqtt_queue: asyncio.Queue = asyncio.Queue()
         self.mqtt: MQTTWrapper | None = None
+        self.machine_types: dict[str, int] = {}
+        self.mode = os.getenv("ZUWEISUNG", "zufall").strip().lower()
+        if self.mode not in MODES:
+            self.mode = "zufall"
+        self.central: list = []  # Heap (deadline, laufende Nr., job) -> frueheste Deadline zuerst
+        self._seq = itertools.count()
+        self.sim_now: datetime | None = None
 
     async def _add_enum_property(self, parent, name, values, node_id):
         enum_node = await parent.add_object(
@@ -75,19 +112,86 @@ class OpcUaServer:
             bidirectional=False,
         )
 
+    @staticmethod
+    def _make_job(job_id, job_type, release, deadline) -> tuple:
+        return (
+            str(getattr(job_id, "Value", job_id)),
+            int(getattr(job_type, "Value", job_type)),
+            _parse_dt(getattr(release, "Value", release)),
+            _parse_dt(getattr(deadline, "Value", deadline)),
+        )
+
     def _enqueue_job(self, machine_name, job_id, job_type, release, deadline) -> bool:
         """Job in die Warteschlange der Maschine legen (Start erledigt _dispatch_loop)."""
         if machine_name not in self.queues:
             return False
-        self.queues[machine_name].append(
-            (
-                str(getattr(job_id, "Value", job_id)),
-                int(getattr(job_type, "Value", job_type)),
-                _parse_dt(getattr(release, "Value", release)),
-                _parse_dt(getattr(deadline, "Value", deadline)),
-            )
-        )
+        self.queues[machine_name].append(self._make_job(job_id, job_type, release, deadline))
         return True
+
+    def _push_central(self, job: tuple) -> None:
+        """add Queue: zentrale Queue, nach Deadline sortiert."""
+        heapq.heappush(self.central, (job[3], next(self._seq), job))
+
+    def _set_mode(self, raw: str) -> None:
+        """Zuweisungsmodus wechseln; bereits wartende Jobs wandern in die neue Struktur."""
+        mode = raw.strip().lower()
+        if mode not in MODES:
+            print(f"[Zuweisung] Unbekannter Modus {raw!r} (erwartet: {', '.join(MODES)})")
+            self._publish_mode()  # Anzeige auf den gueltigen Modus zuruecksetzen
+            return
+        if mode == self.mode:
+            return
+        if mode == "zentral":
+            for queue in self.queues.values():
+                while queue:
+                    self._push_central(queue.popleft())
+        else:
+            names = list(self.machines)
+            while self.central:
+                job = heapq.heappop(self.central)[2]
+                self.queues[random.choice(names)].append(job)
+        self.mode = mode
+        print(f"[Zuweisung] Modus jetzt: {mode}")
+        self._publish_mode()
+
+    def _publish_mode(self) -> None:
+        """Modus retained melden, damit die Anzeige (FUXA) auch nach einem Neuladen stimmt."""
+        if self.mqtt is not None:
+            self.mqtt.client.publish(MODE_TOPIC, self.mode, retain=True)
+
+    def _job_profile(self, machine_name: str, job_type: int):
+        return PROFILES.get(self.machine_types.get(machine_name, 1), {}).get(job_type)
+
+    def _choose_machine(self, job: tuple, idle: list[str]) -> str:
+        """Auswahl nach zuweisung_ablauf.drawio. idle = verfuegbare Maschinen (Zustand 0).
+
+        - Anzahl M mit DL-Einhaltung > 1  -> M mit geringster Energie
+        - Anzahl M mit DL-Einhaltung = 1  -> diese M
+        - keine haelt die Deadline ein    -> bei > 1 verfuegbaren die schnellste, sonst die eine
+        (Anzahl verfuegbar = 0 -> Job bleibt in der Queue; das regelt der Aufrufer.)
+        Gleichstand: Reihenfolge der Maschinennamen, damit die Regel deterministisch ist."""
+        job_type, deadline = job[1], job[3]
+
+        def dauer(m: str) -> float:  # Minuten Sim-Zeit
+            prof = self._job_profile(m, job_type)
+            return sum(d for _, d in prof) if prof else float("inf")
+
+        def energie(m: str) -> float:  # Wh
+            prof = self._job_profile(m, job_type)
+            return sum(p * d / 60.0 for p, d in prof) if prof else float("inf")
+
+        now = self.sim_now
+        mit_dl = [
+            m for m in idle
+            if now is not None and now + dt.timedelta(minutes=dauer(m)) <= deadline
+        ]
+        if len(mit_dl) > 1:
+            return min(mit_dl, key=energie)
+        if len(mit_dl) == 1:
+            return mit_dl[0]
+        if len(idle) > 1:
+            return min(idle, key=dauer)
+        return idle[0]
 
     async def _start_job_on_machine(self, machine_node, job) -> None:
         ns = self.namespace
@@ -140,6 +244,10 @@ class OpcUaServer:
                 "state": await node.get_child([f"{ns}:Zustand"]),
             }
         fifo: list[str] = []  # Maschinen mit offener Leistungsanfrage, aelteste zuerst
+        central_node = self.server.get_node(ua.NodeId("ZentraleWarteschlange", ns))
+        mode_node = self.server.get_node(ua.NodeId("Zuweisung", ns))
+        self._last_central_len = -1
+        self._last_mode = None
         while True:
             try:
                 power, req = {}, {}
@@ -169,6 +277,7 @@ class OpcUaServer:
                     fifo.pop(0)
 
                 free = max(0.0, self.power_limit - total)
+                idle: list[str] = []
                 for name, node in self.machines.items():
                     await nodes[name]["avail"].write_value(
                         ua.Variant(free, ua.VariantType.Double)
@@ -179,9 +288,28 @@ class OpcUaServer:
                         job = queue.popleft()
                         await self._start_job_on_machine(node, job)
                         print(f"[Dispatch] '{job[0]}' (Typ {job[1]}) startet auf {name}.")
+                    elif zustand == 0:
+                        idle.append(name)
                     if self._last_queue_len.get(name) != len(queue):
                         await self._write_int(node, "Warteschlange", len(queue))
                         self._last_queue_len[name] = len(queue)
+
+                # Zentrale Zuweisung: solange Jobs warten und Maschinen frei sind
+                while self.mode == "zentral" and self.central and idle:
+                    job = heapq.heappop(self.central)[2]  # pop Queue (frueheste Deadline)
+                    name = self._choose_machine(job, idle)
+                    idle.remove(name)
+                    await self._start_job_on_machine(self.machines[name], job)
+                    print(f"[Zentral] '{job[0]}' (Typ {job[1]}) -> {name}.")
+
+                if self._last_central_len != len(self.central):
+                    await central_node.write_value(
+                        ua.Variant(len(self.central), ua.VariantType.Int32)
+                    )
+                    self._last_central_len = len(self.central)
+                if self._last_mode != self.mode:
+                    await mode_node.write_value(ua.Variant(self.mode, ua.VariantType.String))
+                    self._last_mode = self.mode
             except Exception as exc:
                 print(f"[Dispatch] Fehler: {exc}")
             await asyncio.sleep(0.05)
@@ -210,8 +338,9 @@ class OpcUaServer:
             entry = entry.strip()
             if not entry:
                 continue
-            name, _, _ = entry.partition(":")
+            name, _, mtype = entry.partition(":")
             name = name.strip()
+            self.machine_types[name] = int(mtype) if mtype.strip().isdigit() else 1
 
             # Die Mandatory-Kinder des FDMType (Zustand, aktuellerJob, ...) legt
             # asyncua beim Instanziieren selbst an; hier nur holen und befuellen.
@@ -477,11 +606,15 @@ class OpcUaServer:
                 ).isoformat()
                 deadline = data.get("deadline", default_deadline)
 
-                self._enqueue_job(machine_name, job_id, job_typ, release, deadline)
-                print(
-                    f"[MQTT] Job '{job_id}' (Typ={job_typ}) zufällig "
-                    f"an '{machine_name}' eingereiht."
-                )
+                if self.mode == "zentral":
+                    self._push_central(self._make_job(job_id, job_typ, release, deadline))
+                    print(f"[MQTT] Job '{job_id}' (Typ={job_typ}) in zentrale Queue.")
+                else:
+                    self._enqueue_job(machine_name, job_id, job_typ, release, deadline)
+                    print(
+                        f"[MQTT] Job '{job_id}' (Typ={job_typ}) zufällig "
+                        f"an '{machine_name}' eingereiht."
+                    )
             except Exception as exc:
                 print(f"[MQTT] Fehler beim Verarbeiten der Nachricht: {exc}")
             finally:
@@ -512,9 +645,23 @@ class OpcUaServer:
 
         # Der Client hat die Wrapper-Methode on_message schon gebunden; ein Austausch
         # des Attributs wirkt daher nicht. Callback pro Topic registrieren.
+        def on_tick(client, userdata, msg):
+            try:
+                self.sim_now = _parse_dt(msg.payload.decode("utf-8").strip())
+            except ValueError as exc:
+                print(f"[MQTT] Ungültiger Tick: {exc}")
+
+        def on_mode(client, userdata, msg):
+            loop.call_soon_threadsafe(self._set_mode, msg.payload.decode("utf-8"))
+
         mqtt_client.subscribe(self.mqtt_topic)
         mqtt_client.subscribe_with_callback(self.mqtt_topic, on_message)
+        mqtt_client.subscribe(TICK_TOPIC)
+        mqtt_client.subscribe_with_callback(TICK_TOPIC, on_tick)
+        mqtt_client.subscribe(MODE_TOPIC)
+        mqtt_client.subscribe_with_callback(MODE_TOPIC, on_mode)
         mqtt_client.loop_start()
+        self._publish_mode()  # aktuellen Modus melden, damit FUXA ihn beim Start anzeigt
 
     async def setup(self):
         await self.server.init()
@@ -540,6 +687,19 @@ class OpcUaServer:
             ua.QualifiedName("Anschlussleistung", self.namespace),
             self.power_limit,
             varianttype=ua.VariantType.Double,
+        )
+        # Zuweisung (Aufgabe 3): aktueller Modus und Laenge der zentralen Queue, nur lesbar
+        await objects_node.add_variable(
+            ua.NodeId("Zuweisung", self.namespace),
+            ua.QualifiedName("Zuweisung", self.namespace),
+            self.mode,
+            varianttype=ua.VariantType.String,
+        )
+        await objects_node.add_variable(
+            ua.NodeId("ZentraleWarteschlange", self.namespace),
+            ua.QualifiedName("ZentraleWarteschlange", self.namespace),
+            0,
+            varianttype=ua.VariantType.Int32,
         )
         await self._create_model()
 
