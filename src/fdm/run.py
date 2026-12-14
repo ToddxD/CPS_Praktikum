@@ -22,6 +22,10 @@ MQTT_HOST = os.getenv("MQTT_HOST", "mqttbroker")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
 TICK_TOPIC = "tickgen/tick"
 CMD_TOPIC = os.getenv("CMD_TOPIC", "/fdm/command")
+# Ergebnis je Job (fertig/abgebrochen) fuer den Vergleich Zufall vs. Zentral
+RESULT_TOPIC = os.getenv("RESULT_TOPIC", "fdm/ergebnis")
+# Name der Fabrik-Instanz (z. B. "zentral"); macht die MQTT-Client-IDs eindeutig
+INSTANCE = os.getenv("INSTANCE", "").strip()
 # Fenster fuer die gleitende Auslastung: 120 Ticks a 30 s Simulationszeit = 60 min
 UTILIZATION_WINDOW_TICKS = int(os.getenv("UTILIZATION_WINDOW_TICKS", "120"))
 
@@ -159,7 +163,8 @@ class FdmWorker:
             client.subscribe(CMD_TOPIC)
 
         self.mqtt = mqtt.Client(
-            mqtt.CallbackAPIVersion.VERSION2, f"{self.machine_id}_worker"
+            mqtt.CallbackAPIVersion.VERSION2,
+            f"{INSTANCE + '_' if INSTANCE else ''}{self.machine_id}_worker",
         )
         self.mqtt.on_connect = on_connect
         self.mqtt.on_message = on_message
@@ -239,6 +244,11 @@ class FdmWorker:
         await self._release_power()
         await self._set_state(FAILED)
 
+    def _publish_result(self, job_id: str, status: str, **extra):
+        data = {"job_id": job_id, "machine_id": self.machine_id,
+                "machine_type": self.machine_type, "status": status, **extra}
+        self.mqtt.publish(RESULT_TOPIC, json.dumps(data))
+
     # ---- Job ----------------------------------------------------------------
     async def _execute_job(self, job_id: str, job_type: int, release, deadline):
         profile = PROFILES[self.machine_type].get(job_type)
@@ -270,6 +280,14 @@ class FdmWorker:
         else:
             self.missed += 1
         await self._write_metrics()
+        self._publish_result(
+            job_id, "fertig",
+            job_type=job_type,
+            durchlauf_min=throughput_min,
+            wartezeit_min=(start - release).total_seconds() / 60.0,  # bis Start auf der Maschine
+            energie_wh=sum(p * m / 60.0 for p, m in profile),
+            deadline_ok=end <= deadline,
+        )
         await self._set_state(IDLE)
         print(
             f"[{self.machine_id}] '{job_id}' fertig, Durchlaufzeit "
@@ -349,11 +367,13 @@ class FdmWorker:
                                     _as_utc(await self.nodes["deadline"].read_value()),
                                 )
                             except _MachineFaultRequested:
+                                self._publish_result(job_id, "abgebrochen")
                                 await self._enter_fault_state("MQTT-Befehl waehrend Job")
                             except (ConnectionError, asyncio.CancelledError):
                                 raise
                             except Exception as exc:
                                 print(f"[{self.machine_id}] Fehler bei '{job_id}': {exc}")
+                                self._publish_result(job_id, "abgebrochen")
                                 await self._release_power()
                                 await self._set_state(FAILED)
                                 await asyncio.sleep(2)

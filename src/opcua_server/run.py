@@ -22,8 +22,27 @@ DEFAULT_MACHINES = ",".join(f"FDM_{t}_{i}:{t}" for t in (1, 2, 3) for i in (1, 2
 TICK_TOPIC = "tickgen/tick"
 # Zuweisungsmodus, umschaltbar per MQTT (FUXA): "zufall" = Aufgabe 2 (keine Koordination),
 # "zentral" = Aufgabe 3 (zentrale Queue, Auswahl nach zuweisung_ablauf.drawio)
-MODE_TOPIC = "fuxa/zuweisung/modus"
+MODE_TOPIC = os.getenv("MODE_TOPIC", "fuxa/zuweisung/modus")
 MODES = ("zufall", "zentral")
+# Vergleich der Modi: Ergebnisse je Job (von den FDM-Workern) und Reset aus FUXA
+RESULT_TOPIC = os.getenv("RESULT_TOPIC", "fdm/ergebnis")  # je Instanz eigenes Topic
+RESET_TOPIC = "fuxa/vergleich/reset"
+# Kennzahl -> OPC-UA-Datentyp (Knoten Vergleich.<modus>.<kennzahl>)
+VERGLEICH_KENNZAHLEN = {
+    "Jobs": ua.VariantType.Int32,               # fertige Jobs
+    "DeadlinesErfuellt": ua.VariantType.Int32,
+    "DeadlinesVerletzt": ua.VariantType.Int32,
+    "Abgebrochen": ua.VariantType.Int32,        # z. B. durch Maschinenfehler
+    "TermintreueProzent": ua.VariantType.Double,
+    "DurchlaufzeitMittel": ua.VariantType.Double,  # Sim-Minuten, Freigabe bis Ende
+    "WartezeitMittel": ua.VariantType.Double,      # Sim-Minuten, Freigabe bis Start
+    "EnergieProJob": ua.VariantType.Double,        # Wh
+    "VerpasstLetzte100": ua.VariantType.Double,    # % verpasste Deadlines der letzten 100 Jobs
+}
+TYPEN = (1, 2, 3)
+for _t in TYPEN:  # je Maschinentyp: fertige Jobs und mittlere Durchlaufzeit
+    VERGLEICH_KENNZAHLEN[f"Typ{_t}Jobs"] = ua.VariantType.Int32
+    VERGLEICH_KENNZAHLEN[f"Typ{_t}DurchlaufzeitMittel"] = ua.VariantType.Double
 
 # Stufenprofile [(Power W, Dauer min), ...] je Maschinentyp und Jobtyp (Aufgabenblatt 2.1.2).
 # Kopie der Tabelle aus src/fdm/run.py -- bei Aenderungen beide Stellen anpassen.
@@ -85,6 +104,9 @@ class OpcUaServer:
         self.central: list = []  # Heap (deadline, laufende Nr., job) -> frueheste Deadline zuerst
         self._seq = itertools.count()
         self.sim_now: datetime | None = None
+        self.job_mode: dict[str, str] = {}  # job_id -> Modus, in dem der Job gestartet wurde
+        self.stats = {m: self._empty_stats() for m in MODES}
+        self._stats_dirty = True
 
     async def _add_enum_property(self, parent, name, values, node_id):
         enum_node = await parent.add_object(
@@ -159,6 +181,71 @@ class OpcUaServer:
         if self.mqtt is not None:
             self.mqtt.client.publish(MODE_TOPIC, self.mode, retain=True)
 
+    @staticmethod
+    def _empty_stats() -> dict:
+        return {"jobs": 0, "met": 0, "missed": 0, "abgebrochen": 0,
+                "durchlauf": 0.0, "wartezeit": 0.0, "energie": 0.0,
+                "typ": {t: {"jobs": 0, "durchlauf": 0.0} for t in TYPEN},
+                "letzte100": collections.deque(maxlen=100)}  # True = Deadline verpasst
+
+    def _add_result(self, raw: str) -> None:
+        """Ergebnis eines Jobs dem Modus zuordnen, in dem er gestartet wurde."""
+        try:
+            data = json.loads(raw)
+            mode = self.job_mode.pop(str(data.get("job_id")), None)
+            if mode is None:
+                return  # vor einem Server-Neustart gestartet: keinem Modus zuzuordnen
+            st = self.stats[mode]
+            if data.get("status") == "fertig":
+                st["jobs"] += 1
+                st["met" if data.get("deadline_ok") else "missed"] += 1
+                st["durchlauf"] += float(data.get("durchlauf_min", 0.0))
+                st["wartezeit"] += float(data.get("wartezeit_min", 0.0))
+                st["energie"] += float(data.get("energie_wh", 0.0))
+                st["letzte100"].append(not data.get("deadline_ok"))
+                typ = st["typ"].get(int(data.get("machine_type", 0)))
+                if typ is not None:
+                    typ["jobs"] += 1
+                    typ["durchlauf"] += float(data.get("durchlauf_min", 0.0))
+            else:
+                st["abgebrochen"] += 1
+            self._stats_dirty = True
+        except (ValueError, TypeError, AttributeError) as exc:
+            print(f"[Vergleich] Ungueltiges Ergebnis: {exc}")
+
+    def _reset_stats(self) -> None:
+        self.stats = {m: self._empty_stats() for m in MODES}
+        self._stats_dirty = True
+        print("[Vergleich] Kennzahlen zurueckgesetzt.")
+
+    async def _write_stats(self) -> None:
+        ns = self.namespace
+        for mode, st in self.stats.items():
+            n = st["jobs"]
+            values = {
+                "Jobs": n,
+                "DeadlinesErfuellt": st["met"],
+                "DeadlinesVerletzt": st["missed"],
+                "Abgebrochen": st["abgebrochen"],
+                "TermintreueProzent": 100.0 * st["met"] / n if n else 0.0,
+                "DurchlaufzeitMittel": st["durchlauf"] / n if n else 0.0,
+                "WartezeitMittel": st["wartezeit"] / n if n else 0.0,
+                "EnergieProJob": st["energie"] / n if n else 0.0,
+                "VerpasstLetzte100": (
+                    100.0 * sum(st["letzte100"]) / len(st["letzte100"]) if st["letzte100"] else 0.0
+                ),
+            }
+            for t, typ in st["typ"].items():
+                values[f"Typ{t}Jobs"] = typ["jobs"]
+                values[f"Typ{t}DurchlaufzeitMittel"] = (
+                    typ["durchlauf"] / typ["jobs"] if typ["jobs"] else 0.0
+                )
+            for key, vtype in VERGLEICH_KENNZAHLEN.items():
+                val = round(values[key], 1) if vtype == ua.VariantType.Double else values[key]
+                await self.server.get_node(ua.NodeId(f"Vergleich.{mode}.{key}", ns)).write_value(
+                    ua.Variant(val, vtype)
+                )
+
     def _job_profile(self, machine_name: str, job_type: int):
         return PROFILES.get(self.machine_types.get(machine_name, 1), {}).get(job_type)
 
@@ -196,6 +283,7 @@ class OpcUaServer:
     async def _start_job_on_machine(self, machine_node, job) -> None:
         ns = self.namespace
         job_id_str, job_type_int, release_dt, deadline_dt = job
+        self.job_mode[job_id_str] = self.mode  # fuer den Vergleich der Modi
         instance_job = await machine_node.get_child([f"{ns}:aktuellerJob"])
 
         await (await instance_job.get_child([f"{ns}:jobId"])).write_value(
@@ -247,6 +335,7 @@ class OpcUaServer:
         central_node = self.server.get_node(ua.NodeId("ZentraleWarteschlange", ns))
         mode_node = self.server.get_node(ua.NodeId("Zuweisung", ns))
         self._last_central_len = -1
+        self._last_factory: dict = {}
         self._last_mode = None
         while True:
             try:
@@ -307,6 +396,19 @@ class OpcUaServer:
                         ua.Variant(len(self.central), ua.VariantType.Int32)
                     )
                     self._last_central_len = len(self.central)
+                factory = {"GesamtLeistung": total}
+                for t in TYPEN:
+                    factory[f"WarteschlangeTyp{t}"] = sum(
+                        len(q) for n_, q in self.queues.items() if self.machine_types.get(n_) == t
+                    )
+                for key, val in factory.items():
+                    if self._last_factory.get(key) != val:
+                        vt = ua.VariantType.Double if key == "GesamtLeistung" else ua.VariantType.Int32
+                        await self.server.get_node(ua.NodeId(key, ns)).write_value(ua.Variant(val, vt))
+                        self._last_factory[key] = val
+                if self._stats_dirty:
+                    self._stats_dirty = False
+                    await self._write_stats()
                 if self._last_mode != self.mode:
                     await mode_node.write_value(ua.Variant(self.mode, ua.VariantType.String))
                     self._last_mode = self.mode
@@ -640,6 +742,8 @@ class OpcUaServer:
         mqtt_client = MQTTWrapper(
             broker_ip=self.mqtt_host,
             broker_port=self.mqtt_port,
+            # eindeutiger Client-Name, sonst wirft der Broker eine zweite Instanz raus
+            name=os.getenv("MQTT_CLIENT_NAME", "opcua_server"),
         )
         self.mqtt = mqtt_client
 
@@ -660,6 +764,17 @@ class OpcUaServer:
         mqtt_client.subscribe_with_callback(TICK_TOPIC, on_tick)
         mqtt_client.subscribe(MODE_TOPIC)
         mqtt_client.subscribe_with_callback(MODE_TOPIC, on_mode)
+
+        def on_result(client, userdata, msg):
+            loop.call_soon_threadsafe(self._add_result, msg.payload.decode("utf-8"))
+
+        def on_reset(client, userdata, msg):
+            loop.call_soon_threadsafe(self._reset_stats)
+
+        mqtt_client.subscribe(RESULT_TOPIC)
+        mqtt_client.subscribe_with_callback(RESULT_TOPIC, on_result)
+        mqtt_client.subscribe(RESET_TOPIC)
+        mqtt_client.subscribe_with_callback(RESET_TOPIC, on_reset)
         mqtt_client.loop_start()
         self._publish_mode()  # aktuellen Modus melden, damit FUXA ihn beim Start anzeigt
 
@@ -701,6 +816,37 @@ class OpcUaServer:
             0,
             varianttype=ua.VariantType.Int32,
         )
+        # Fabrik-Werte fuer Dashboards: aktuelle Gesamtleistung und Warteschlange je Maschinentyp
+        await objects_node.add_variable(
+            ua.NodeId("GesamtLeistung", self.namespace),
+            ua.QualifiedName("GesamtLeistung", self.namespace),
+            0.0,
+            varianttype=ua.VariantType.Double,
+        )
+        for t in TYPEN:
+            await objects_node.add_variable(
+                ua.NodeId(f"WarteschlangeTyp{t}", self.namespace),
+                ua.QualifiedName(f"WarteschlangeTyp{t}", self.namespace),
+                0,
+                varianttype=ua.VariantType.Int32,
+            )
+        # Vergleich der Zuweisungsmodi: Vergleich/<modus>/<kennzahl>
+        vergleich = await objects_node.add_object(
+            ua.NodeId("Vergleich", self.namespace),
+            ua.QualifiedName("Vergleich", self.namespace),
+        )
+        for mode in MODES:
+            mode_obj = await vergleich.add_object(
+                ua.NodeId(f"Vergleich.{mode}", self.namespace),
+                ua.QualifiedName(mode, self.namespace),
+            )
+            for key, vtype in VERGLEICH_KENNZAHLEN.items():
+                await mode_obj.add_variable(
+                    ua.NodeId(f"Vergleich.{mode}.{key}", self.namespace),
+                    ua.QualifiedName(key, self.namespace),
+                    0 if vtype == ua.VariantType.Int32 else 0.0,
+                    varianttype=vtype,
+                )
         await self._create_model()
 
     async def start(self):

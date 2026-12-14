@@ -15,6 +15,7 @@ services:
       <<: *opcua-env
       POWER_LIMIT_W: "2000"   # feste Anschlussleistung des Produktionssystems (W)
       ZUWEISUNG: "zufall"     # Startmodus: zufall (Aufgabe 2) | zentral (Aufgabe 3), in FUXA umschaltbar
+      MQTT_CLIENT_NAME: "opcua_server"
     healthcheck:
       test: ["CMD-SHELL", "python -c 'import socket; s=socket.socket(); s.settimeout(1); s.connect((\"localhost\", 4840)); s.close()' || exit 1"]
       interval: 5s
@@ -165,4 +166,89 @@ services:
         mqttbroker:
           condition: service_started
         opcua_server:
+          condition: service_healthy
+
+  # ---- Zweite Fabrik fuer den Vergleich: dieselben Jobs, zentrale Zuweisung (Aufgabe 3) ----
+  opcua_server_zentral:
+    build:
+      context: ./src/opcua_server
+      dockerfile: Dockerfile
+    image: opcua_server:0.1
+    container_name: opcua_server_zentral
+    ports:
+      - "127.0.0.1:4841:4840"
+    environment:
+      OPC_NS_URI: http://haw-hamburg.de/cps
+      POWER_LIMIT_W: "2000"
+      ZUWEISUNG: "zentral"
+      MODE_TOPIC: "fuxa/zuweisung/modus/zentral"
+      RESULT_TOPIC: "fdm/zentral/ergebnis"
+      MQTT_CLIENT_NAME: "opcua_server_zentral"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import socket; s=socket.socket(); s.settimeout(1); s.connect((\"localhost\", 4840)); s.close()' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      - mqttbroker
+
+  fdm_zentral_1:
+      build:
+        context: ./src/fdm
+        dockerfile: Dockerfile
+      image: fdm1:0.1
+      container_name: fdm_zentral1
+      restart: unless-stopped
+      environment:
+        OPC_SERVER_URL: "opc.tcp://opcua_server_zentral:4840/haw/cps"
+        MACHINE_IDS: "FDM_1_1,FDM_1_2,FDM_1_3"
+        MACHINE_TYPE: "1"
+        INSTANCE: "zentral"
+        RESULT_TOPIC: "fdm/zentral/ergebnis"
+        CMD_TOPIC: "/fdm/zentral/command"
+      depends_on:
+        mqttbroker:
+          condition: service_started
+        opcua_server_zentral:
+          condition: service_healthy
+
+  fdm_zentral_2:
+      build:
+        context: ./src/fdm
+        dockerfile: Dockerfile
+      image: fdm2:0.1
+      container_name: fdm_zentral2
+      restart: unless-stopped
+      environment:
+        OPC_SERVER_URL: "opc.tcp://opcua_server_zentral:4840/haw/cps"
+        MACHINE_IDS: "FDM_2_1,FDM_2_2,FDM_2_3"
+        MACHINE_TYPE: "2"
+        INSTANCE: "zentral"
+        RESULT_TOPIC: "fdm/zentral/ergebnis"
+        CMD_TOPIC: "/fdm/zentral/command"
+      depends_on:
+        mqttbroker:
+          condition: service_started
+        opcua_server_zentral:
+          condition: service_healthy
+
+  fdm_zentral_3:
+      build:
+        context: ./src/fdm
+        dockerfile: Dockerfile
+      image: fdm3:0.1
+      container_name: fdm_zentral3
+      restart: unless-stopped
+      environment:
+        OPC_SERVER_URL: "opc.tcp://opcua_server_zentral:4840/haw/cps"
+        MACHINE_IDS: "FDM_3_1,FDM_3_2,FDM_3_3"
+        MACHINE_TYPE: "3"
+        INSTANCE: "zentral"
+        RESULT_TOPIC: "fdm/zentral/ergebnis"
+        CMD_TOPIC: "/fdm/zentral/command"
+      depends_on:
+        mqttbroker:
+          condition: service_started
+        opcua_server_zentral:
           condition: service_healthy
