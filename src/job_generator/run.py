@@ -27,7 +27,7 @@ def generate_job(timestamp):
         "job_id": unique_job_id,
         "job_type": random.choice(job_types),
         "release_time": timestamp,
-        "deadline": (release_time + datetime.timedelta(minutes=random.randint(60, 240))).isoformat(),
+        "deadline": (release_time + datetime.timedelta(minutes=random.randint(40, 100))).isoformat(),
     }
 
 
