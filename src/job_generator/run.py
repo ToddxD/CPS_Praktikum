@@ -56,16 +56,16 @@ def on_message_tick(client, userdata, msg):
         case "stop":
             pass
         case "normal":
-            if (tick_counter % (15 + job_randomness)) == 0:
-                job_randomness = random.randint(-3, 3)
+            if (tick_counter % (60 + job_randomness)) == 0:
+                job_randomness = random.randint(-10, 10)
                 publish_jobs(random.randint(0, 1), timestamp, client)
         case "burst":
-            if (tick_counter % (3 + job_randomness)) == 0:
-                job_randomness = random.randint(-2, 2)
-                publish_jobs(random.randint(1, 3), timestamp, client)
+            if (tick_counter % (50 + job_randomness)) == 0:
+                job_randomness = random.randint(-10, 10)
+                publish_jobs(random.randint(1, 2), timestamp, client)
         case "max":
-            if (tick_counter % (2 + job_randomness)) == 0:
-                job_randomness = random.randint(-1, 1)
+            if (tick_counter % (40 + job_randomness)) == 0:
+                job_randomness = random.randint(-5, 5)
                 publish_jobs(random.randint(2, 4), timestamp, client)
 
 
