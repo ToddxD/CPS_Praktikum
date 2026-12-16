@@ -41,7 +41,7 @@ def publish_jobs(count, timestamp, client):
 def on_message_state(client, userdata, msg):
     global state
     new_state = msg.payload.decode("utf-8")
-    if new_state in ["normal", "burst", "max"]:
+    if new_state in ["normal", "burst", "max","stop"]:
         state = new_state
 
 
@@ -53,6 +53,8 @@ def on_message_tick(client, userdata, msg):
     timestamp = msg.payload.decode("utf-8")
 
     match state:
+        case "stop":
+            pass
         case "normal":
             if (tick_counter % (15 + job_randomness)) == 0:
                 job_randomness = random.randint(-3, 3)
