@@ -38,6 +38,8 @@ VERGLEICH_KENNZAHLEN = {
     "WartezeitMittel": ua.VariantType.Double,      # Sim-Minuten, Freigabe bis Start
     "EnergieProJob": ua.VariantType.Double,        # Wh
     "VerpasstLetzte100": ua.VariantType.Double,    # % verpasste Deadlines der letzten 100 Jobs
+    "EnergieWartenLetzte100": ua.VariantType.Double,     # % der letzten 100 Jobs mit Wartezeit auf Energie
+    "EnergieWartezeitLetzte100": ua.VariantType.Double,  # Ø Sim-Minuten Wartezeit (nur Jobs, die gewartet haben)
 }
 TYPEN = (1, 2, 3)
 for _t in TYPEN:  # je Maschinentyp: fertige Jobs und mittlere Durchlaufzeit
@@ -105,6 +107,10 @@ class OpcUaServer:
         self._seq = itertools.count()
         self.sim_now: datetime | None = None
         self.job_mode: dict[str, str] = {}  # job_id -> Modus, in dem der Job gestartet wurde
+        # Wartezeit auf Energie: der Server sieht, wann eine Anfrage nicht bedient werden kann
+        self.machine_job: dict[str, str] = {}        # Maschine -> laufender Job
+        self.energy_wait_since: dict[str, datetime] = {}  # Maschine -> wartet seit (Sim-Zeit)
+        self.energy_wait_min: dict[str, float] = {}  # job_id -> Sim-Minuten auf Energie gewartet
         self.stats = {m: self._empty_stats() for m in MODES}
         self._stats_dirty = True
 
@@ -186,13 +192,17 @@ class OpcUaServer:
         return {"jobs": 0, "met": 0, "missed": 0, "abgebrochen": 0,
                 "durchlauf": 0.0, "wartezeit": 0.0, "energie": 0.0,
                 "typ": {t: {"jobs": 0, "durchlauf": 0.0} for t in TYPEN},
-                "letzte100": collections.deque(maxlen=100)}  # True = Deadline verpasst
+                "letzte100": collections.deque(maxlen=100),  # True = Deadline verpasst
+                "energie_warten": collections.deque(maxlen=100)}  # Sim-Minuten Wartezeit auf Energie je Job
 
     def _add_result(self, raw: str) -> None:
         """Ergebnis eines Jobs dem Modus zuordnen, in dem er gestartet wurde."""
         try:
             data = json.loads(raw)
-            mode = self.job_mode.pop(str(data.get("job_id")), None)
+            job_id = str(data.get("job_id"))
+            mode = self.job_mode.pop(job_id, None)
+            warte_min = self.energy_wait_min.pop(job_id, None)
+            self.machine_job = {m: j for m, j in self.machine_job.items() if j != job_id}
             if mode is None:
                 return  # vor einem Server-Neustart gestartet: keinem Modus zuzuordnen
             st = self.stats[mode]
@@ -203,6 +213,8 @@ class OpcUaServer:
                 st["wartezeit"] += float(data.get("wartezeit_min", 0.0))
                 st["energie"] += float(data.get("energie_wh", 0.0))
                 st["letzte100"].append(not data.get("deadline_ok"))
+                # gewartet = mindestens ein Simulationstakt (30 s) auf Energie; None = nicht gewartet
+                st["energie_warten"].append(warte_min if warte_min and warte_min >= 0.5 else None)
                 typ = st["typ"].get(int(data.get("machine_type", 0)))
                 if typ is not None:
                     typ["jobs"] += 1
@@ -235,6 +247,11 @@ class OpcUaServer:
                     100.0 * sum(st["letzte100"]) / len(st["letzte100"]) if st["letzte100"] else 0.0
                 ),
             }
+            gewartet = [m for m in st["energie_warten"] if m is not None]
+            values["EnergieWartenLetzte100"] = (
+                100.0 * len(gewartet) / len(st["energie_warten"]) if st["energie_warten"] else 0.0
+            )
+            values["EnergieWartezeitLetzte100"] = sum(gewartet) / len(gewartet) if gewartet else 0.0
             for t, typ in st["typ"].items():
                 values[f"Typ{t}Jobs"] = typ["jobs"]
                 values[f"Typ{t}DurchlaufzeitMittel"] = (
@@ -249,13 +266,22 @@ class OpcUaServer:
     def _job_profile(self, machine_name: str, job_type: int):
         return PROFILES.get(self.machine_types.get(machine_name, 1), {}).get(job_type)
 
-    def _choose_machine(self, job: tuple, idle: list[str]) -> str:
-        """Auswahl nach zuweisung_ablauf.drawio. idle = verfuegbare Maschinen (Zustand 0).
+    def _start_power(self, machine_name: str, job_type: int) -> float:
+        """Leistung der ersten Stufe (Vorheizen) - die braucht die Maschine sofort beim Start."""
+        prof = self._job_profile(machine_name, job_type)
+        return prof[0][0] if prof else float("inf")
 
-        - Anzahl M mit DL-Einhaltung > 1  -> M mit geringster Energie
-        - Anzahl M mit DL-Einhaltung = 1  -> diese M
-        - keine haelt die Deadline ein    -> bei > 1 verfuegbaren die schnellste, sonst die eine
-        (Anzahl verfuegbar = 0 -> Job bleibt in der Queue; das regelt der Aufrufer.)
+    def _choose_machine(self, job: tuple, idle: list[str], free_w: float) -> str | None:
+        """Auswahl nach dem Ablaufdiagramm. idle = verfuegbare Maschinen (Zustand 0),
+        free_w = Leistung, die gerade noch frei ist.
+
+        Energie-Einhaltung: die erste Stufe passt in die freie Leistung, die Maschine kann also
+        sofort anfangen, ohne auf Energie zu warten.
+        1. M = Maschinen mit Deadline- UND Energie-Einhaltung
+             |M| > 1 -> energieeffizienteste,  |M| = 1 -> diese
+        2. sonst M = Maschinen mit Energie-Einhaltung
+             |M| > 1 -> schnellste,  |M| = 1 -> diese
+             |M| = 0 -> None: Job geht zurueck in die Queue (das erledigt der Aufrufer)
         Gleichstand: Reihenfolge der Maschinennamen, damit die Regel deterministisch ist."""
         job_type, deadline = job[1], job[3]
 
@@ -268,22 +294,26 @@ class OpcUaServer:
             return sum(p * d / 60.0 for p, d in prof) if prof else float("inf")
 
         now = self.sim_now
-        mit_dl = [
-            m for m in idle
+        mit_energie = [m for m in idle if self._start_power(m, job_type) <= free_w]
+        mit_dl_und_energie = [
+            m for m in mit_energie
             if now is not None and now + dt.timedelta(minutes=dauer(m)) <= deadline
         ]
-        if len(mit_dl) > 1:
-            return min(mit_dl, key=energie)
-        if len(mit_dl) == 1:
-            return mit_dl[0]
-        if len(idle) > 1:
-            return min(idle, key=dauer)
-        return idle[0]
+        if len(mit_dl_und_energie) > 1:
+            return min(mit_dl_und_energie, key=energie)
+        if len(mit_dl_und_energie) == 1:
+            return mit_dl_und_energie[0]
+        if len(mit_energie) > 1:
+            return min(mit_energie, key=dauer)
+        if len(mit_energie) == 1:
+            return mit_energie[0]
+        return None
 
     async def _start_job_on_machine(self, machine_node, job) -> None:
         ns = self.namespace
         job_id_str, job_type_int, release_dt, deadline_dt = job
         self.job_mode[job_id_str] = self.mode  # fuer den Vergleich der Modi
+        self.machine_job[str(machine_node.nodeid.Identifier)] = job_id_str
         instance_job = await machine_node.get_child([f"{ns}:aktuellerJob"])
 
         await (await instance_job.get_child([f"{ns}:jobId"])).write_value(
@@ -346,6 +376,8 @@ class OpcUaServer:
 
                 # offene Anfragen = angefordert, aber noch nicht freigegeben
                 fifo = [n for n in fifo if req[n] > 0 and power[n] == 0]
+                for n in [n for n in self.energy_wait_since if n not in fifo]:
+                    self.energy_wait_since.pop(n)  # Anfrage zurueckgenommen (z. B. Fehler)
                 for name in self.machines:
                     if req[name] > 0 and power[name] == 0 and name not in fifo:
                         fifo.append(name)
@@ -364,6 +396,17 @@ class OpcUaServer:
                     )
                     total += req[name]
                     fifo.pop(0)
+                    since = self.energy_wait_since.pop(name, None)
+                    job_id = self.machine_job.get(name)
+                    if since is not None and job_id and self.sim_now is not None:
+                        self.energy_wait_min[job_id] = self.energy_wait_min.get(job_id, 0.0) + max(
+                            0.0, (self.sim_now - since).total_seconds() / 60.0
+                        )
+                # Was jetzt noch in der Reihe steht, wartet auf Energie (Limit oder Vorrang)
+                for name in fifo:
+                    if name not in self.energy_wait_since and self.machine_job.get(name):
+                        self.energy_wait_since[name] = self.sim_now or datetime.now(timezone.utc)
+                        self.energy_wait_min.setdefault(self.machine_job[name], 0.0)
 
                 free = max(0.0, self.power_limit - total)
                 idle: list[str] = []
@@ -383,11 +426,19 @@ class OpcUaServer:
                         await self._write_int(node, "Warteschlange", len(queue))
                         self._last_queue_len[name] = len(queue)
 
-                # Zentrale Zuweisung: solange Jobs warten und Maschinen frei sind
+                # Zentrale Zuweisung: solange Jobs warten und Maschinen frei sind.
+                # Frei ist, was weder laufende Stufen noch offene Anfragen belegen.
+                free_w = self.power_limit - total - sum(req[n] for n in fifo)
                 while self.mode == "zentral" and self.central and idle:
-                    job = heapq.heappop(self.central)[2]  # pop Queue (frueheste Deadline)
-                    name = self._choose_machine(job, idle)
+                    entry = heapq.heappop(self.central)  # pop Queue (frueheste Deadline)
+                    job = entry[2]
+                    name = self._choose_machine(job, idle, free_w)
+                    if name is None:
+                        # keine freie Maschine bekommt gerade genug Energie: addQueue, spaeter erneut
+                        heapq.heappush(self.central, entry)
+                        break
                     idle.remove(name)
+                    free_w -= self._start_power(name, job[1])  # fuer weitere Jobs dieser Runde
                     await self._start_job_on_machine(self.machines[name], job)
                     print(f"[Zentral] '{job[0]}' (Typ {job[1]}) -> {name}.")
 
