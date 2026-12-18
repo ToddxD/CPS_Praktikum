@@ -11,7 +11,7 @@ JOBS_TOPIC = "generator/jobs"
 STATE_TOPIC = "fuxa/generator/state"
 
 job_id = 0
-job_types = ["pla", "petg", "abs"]
+job_types = [1, 2, 3, 4]  # Jobtypen laut Aufgabenblatt 2.1.2
 state = "normal"
 tick_counter = 0
 job_randomness = 0
@@ -27,7 +27,7 @@ def generate_job(timestamp):
         "job_id": unique_job_id,
         "job_type": random.choice(job_types),
         "release_time": timestamp,
-        "deadline": (release_time + datetime.timedelta(hours=2)).isoformat(),
+        "deadline": (release_time + datetime.timedelta(minutes=random.randint(40, 100))).isoformat(),
     }
 
 
@@ -41,7 +41,7 @@ def publish_jobs(count, timestamp, client):
 def on_message_state(client, userdata, msg):
     global state
     new_state = msg.payload.decode("utf-8")
-    if new_state in ["normal", "burst", "max"]:
+    if new_state in ["normal", "burst", "max","stop"]:
         state = new_state
 
 
@@ -53,17 +53,19 @@ def on_message_tick(client, userdata, msg):
     timestamp = msg.payload.decode("utf-8")
 
     match state:
+        case "stop":
+            pass
         case "normal":
-            if (tick_counter % 15) == 0:
-                job_randomness = random.randint(-3, 3)
+            if (tick_counter % (60 + job_randomness)) == 0:
+                job_randomness = random.randint(-10, 10)
                 publish_jobs(random.randint(0, 1), timestamp, client)
         case "burst":
-            if (tick_counter % 3) == 0:
-                job_randomness = random.randint(-2, 2)
-                publish_jobs(random.randint(1, 3), timestamp, client)
+            if (tick_counter % (50 + job_randomness)) == 0:
+                job_randomness = random.randint(-10, 10)
+                publish_jobs(random.randint(1, 2), timestamp, client)
         case "max":
-            if (tick_counter % 2) == 0:
-                job_randomness = random.randint(-1, 1)
+            if (tick_counter % (40 + job_randomness)) == 0:
+                job_randomness = random.randint(-5, 5)
                 publish_jobs(random.randint(2, 4), timestamp, client)
 
 

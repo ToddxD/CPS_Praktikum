@@ -1,0 +1,50 @@
+2026-12-14T13:57:59.533Z [info] FUXA started!
+2026-12-14T13:57:59.806Z [info] daqstorage.bind-daq-data '/usr/src/app/FUXA/server/_db/daq-data_0_20261214144530.db' database
+2026-12-14T13:57:59.806Z [info] daqstorage.bind-daq-data '/usr/src/app/FUXA/server/_db/daq-data_0_20261214145758.db' database
+2026-12-14T13:57:59.806Z [info] daqstorage.bind-daq-map '/usr/src/app/FUXA/server/_db/daq-map_0.db' database
+2026-12-14T13:57:59.806Z [info] daqstorage.bind-daq-data '/usr/src/app/FUXA/server/_db/daq-data_d_72b849b1-6888467b_20261214144530.db' database
+2026-12-14T13:57:59.806Z [info] daqstorage.bind-daq-data '/usr/src/app/FUXA/server/_db/daq-data_d_72b849b1-6888467b_20261214145758.db' database
+2026-12-14T13:57:59.806Z [info] daqstorage.bind-daq-map '/usr/src/app/FUXA/server/_db/daq-map_d_72b849b1-6888467b.db' database
+2026-12-14T13:57:59.807Z [info] daqstorage.bind-daq-data '/usr/src/app/FUXA/server/_db/daq-data_d_c0a5e5eb-b3fb4afb_20261214144532.db' database
+2026-12-14T13:57:59.807Z [info] daqstorage.bind-daq-map '/usr/src/app/FUXA/server/_db/daq-map_d_c0a5e5eb-b3fb4afb.db' database
+2026-12-14T13:57:59.807Z [info] daqstorage.bind-daq-data '/usr/src/app/FUXA/server/_db/daq-data_d_c0a5e5eb-b3fb4afb_20261214145759.db' database
+2026-12-14T13:57:59.807Z [info] daqstorage.bind-daq-data '/usr/src/app/FUXA/server/_db/daq-data_d_04f1134e-dd1b96ab_20261214144532.db' database
+2026-12-14T13:57:59.807Z [info] daqstorage.bind-daq-map '/usr/src/app/FUXA/server/_db/daq-map_d_04f1134e-dd1b96ab.db' database
+2026-12-14T13:57:59.807Z [info] daqstorage.bind-daq-data '/usr/src/app/FUXA/server/_db/daq-data_d_04f1134e-dd1b96ab_20261214145759.db' database
+2026-12-14T13:57:59.858Z [info] 'FUXA Server' restored 0/0 values
+2026-12-14T13:57:59.858Z [info] daqstorage.connected-to-map '/usr/src/app/FUXA/server/_db/daq-map_0.db' database
+2026-12-14T13:57:59.858Z [info] daqstorage.connected-to-map '/usr/src/app/FUXA/server/_db/daq-map_d_72b849b1-6888467b.db' database
+2026-12-14T13:57:59.859Z [info] daqstorage.check-to-archive-db-file '/usr/src/app/FUXA/server/_db/daq-data_0_20261214144530.db'
+2026-12-14T13:57:59.859Z [info] daqstorage.check-to-archive-db-file '/usr/src/app/FUXA/server/_db/daq-data_d_72b849b1-6888467b_20261214144530.db'
+2026-12-14T13:57:59.860Z [info] daqstorage.connected-to-data '/usr/src/app/FUXA/server/_db/daq-data_d_72b849b1-6888467b_20261214145758.db' database
+2026-12-14T13:57:59.860Z [info] daqstorage.connected-to-data '/usr/src/app/FUXA/server/_db/daq-data_0_20261214145758.db' database
+2026-12-14T13:57:59.861Z [info] daqstorage.connected-to-map '/usr/src/app/FUXA/server/_db/daq-map_d_c0a5e5eb-b3fb4afb.db' database
+2026-12-14T13:57:59.861Z [info] daqstorage.check-to-archive-db-file '/usr/src/app/FUXA/server/_db/daq-data_d_c0a5e5eb-b3fb4afb_20261214144532.db'
+2026-12-14T13:57:59.861Z [info] daqstorage.check-to-archive-db-file '/usr/src/app/FUXA/server/_db/daq-data_d_04f1134e-dd1b96ab_20261214144532.db'
+2026-12-14T13:57:59.861Z [info] daqstorage.connected-to-map '/usr/src/app/FUXA/server/_db/daq-map_d_04f1134e-dd1b96ab.db' database
+2026-12-14T13:57:59.864Z [info] daqstorage.connected-to-data '/usr/src/app/FUXA/server/_db/daq-data_d_c0a5e5eb-b3fb4afb_20261214145759.db' database
+2026-12-14T13:57:59.865Z [info] daqstorage.load-map successful! '0'
+2026-12-14T13:57:59.865Z [info] daqstorage.load-map successful! 'd_72b849b1-6888467b'
+2026-12-14T13:57:59.866Z [info] 'MQTT' connected!
+2026-12-14T13:57:59.871Z [info] daqstorage.connected-to-data '/usr/src/app/FUXA/server/_db/daq-data_d_04f1134e-dd1b96ab_20261214145759.db' database
+2026-12-14T13:57:59.890Z [info] daqstorage.load-map successful! 'd_04f1134e-dd1b96ab'
+2026-12-14T13:57:59.892Z [info] daqstorage.check-to-archive-db-file '/usr/src/app/FUXA/server/_db/archive/daq-data_0_20261214144530_20261214145714.db'
+2026-12-14T13:57:59.892Z [info] daqstorage.load-map successful! 'd_c0a5e5eb-b3fb4afb'
+2026-12-14T13:57:59.892Z [info] daqstorage.check-to-archive-db-file '/usr/src/app/FUXA/server/_db/archive/daq-data_d_72b849b1-6888467b_20261214144530_20261214145609.db'
+2026-12-14T13:57:59.894Z [info] daqstorage.check-to-archive-db-file '/usr/src/app/FUXA/server/_db/archive/daq-data_d_04f1134e-dd1b96ab_20261214144532_20261214145714.db'
+2026-12-14T13:57:59.895Z [info] daqstorage.check-to-archive-db-file '/usr/src/app/FUXA/server/_db/archive/daq-data_d_c0a5e5eb-b3fb4afb_20261214144532_20261214145719.db'
+2026-12-14T13:57:59.916Z [info] 'MQTT' restored 0/0 values
+2026-12-14T13:57:59.974Z [info] 'OPCUA Zentral' connection
+2026-12-14T13:57:59.981Z [info] 'OPCUA Zentral' connected!
+2026-12-14T13:57:59.983Z [info] 'OPCUA Zentral' restored 0/0 values
+2026-12-14T13:57:59.991Z [info] 'OPCUA Zentral' subscription created!
+2026-12-14T13:58:00.094Z [info] 'OPCUA' connection
+2026-12-14T13:58:00.099Z [info] 'OPCUA' connected!
+2026-12-14T13:58:00.101Z [info] 'OPCUA' restored 0/0 values
+2026-12-14T13:58:00.104Z [info] 'OPCUA' subscription created!
+2026-12-14T13:58:00.826Z [info] alarmsstorage.connected-to /usr/src/app/FUXA/server/_appdata/alarms.fuxap.db database.
+2026-12-14T13:58:00.828Z [info] alarms.alarmstorage-init-successful!
+2026-12-14T13:58:01.075Z [info] [Node-RED] Started at /nodered
+2026-12-14T13:58:01.077Z [info] WebServer is running http://127.0.0.1:1881/
+2026-12-14T13:58:01.250Z [info] socket.io client connected Uu4dawqgbuTqhXWOAAAB
+2026-12-14T13:58:07.825Z [info] socket.io client connected QVt8eeNgQ578hZBnAAAD
